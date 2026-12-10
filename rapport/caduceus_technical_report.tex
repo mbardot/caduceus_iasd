@@ -1,0 +1,274 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage[margin=24mm,top=23mm,bottom=23mm]{geometry}
+\usepackage{amsmath,amssymb,microtype}
+\usepackage{graphicx,xcolor}
+\usepackage{titlesec,fancyhdr}
+\usepackage[colorlinks=true,linkcolor=teal!55!black,citecolor=teal!55!black,
+  urlcolor=teal!55!black,pdftitle={Caduceus: Technical Report},
+  pdfauthor={Mattis Borderies}]{hyperref}
+
+\definecolor{ink}{HTML}{15334A}
+\definecolor{muted}{HTML}{4A6170}
+\titleformat{\section}{\Large\bfseries\color{ink}}{\thesection}{0.65em}{}
+\titleformat{\subsection}{\normalsize\bfseries\color{ink}}{\thesubsection}{0.65em}{}
+\titlespacing*{\section}{0pt}{1.0\baselineskip}{0.42\baselineskip}
+\titlespacing*{\subsection}{0pt}{0.8\baselineskip}{0.32\baselineskip}
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\small\sffamily\color{muted}Caduceus}
+\fancyhead[R]{\small\sffamily\color{muted}Technical report}
+\fancyfoot[R]{\small\sffamily\color{muted}\thepage}
+\renewcommand{\headrulewidth}{0.3pt}
+\setlength{\headheight}{15pt}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{0.54em}
+\raggedbottom
+
+\newcommand{\RC}{\mathcal{R}}
+\newcommand{\rev}{\mathsf{R}}
+\DeclareMathOperator{\SiLU}{SiLU}
+\DeclareMathOperator{\softplus}{softplus}
+\DeclareMathOperator{\Conv}{CausalConv}
+
+\newcommand{\reportpart}[1]{%
+  \par\addvspace{0.8\baselineskip}%
+  \refstepcounter{part}%
+  \addcontentsline{toc}{part}{\protect\numberline{\thepart}#1}%
+  {\color{ink}\Large\bfseries \thepart\enspace #1\par}\nobreak
+}
+
+\begin{document}
+{\color{ink}\huge\bfseries Caduceus\par}
+\vspace{2pt}
+{\color{ink}\Large Bidirectional and reverse-complement equivariant DNA modeling\par}
+\vspace{6pt}
+{\sffamily\small Mattis Borderies \hfill Technical report on Schiff et al.\ (ICML 2024)\par}
+
+{\small\textbf{AI disclosure.} AI was used to assist with report layout, to expedite the writing
+ of certain formulas, and to translate from French to English. Some code snippets were also generated 
+ by AI. However, all the written ideas, the report's structure and logic, as well as the architectural
+implementations, were done manually.
+\par}
+
+\reportpart{Key Concepts of the Paper}
+
+\section{Modeling long DNA sequences}
+A chromosomal DNA strand can contain millions of nucleotides, represented by the letters \(\mathtt{A},\mathtt{T},\mathtt{C},\mathtt{G}\). Each base pairs with its complement on the opposite strand, \(\mathtt{A}\) with \(\mathtt{T}\) and \(\mathtt{C}\) with \(\mathtt{G}\). The strand opposite \(5'\text{-}\mathtt{ATCG}\text{-}3'\) is \(3'\text{-}\mathtt{TAGC}\text{-}5'\). Read from \(5'\) to \(3'\), the opposite strand gives \(\mathtt{CGAT}\), the \emph{reverse complement} (RC).
+
+Protein-coding genes carry instructions for making proteins. Some DNA regions have no known function.
+ Regulatory elements can be inactive in a given cell type, and active elements can enhance or repress
+  transcription from thousands of bases away, upstream or downstream of a gene. Dense self-attention 
+  has quadratic cost in sequence length. Caduceus \cite{caduceus} builds on Mamba \cite{mamba} to 
+  process long sequences with linear work while using context in both directions.
+
+At the encoder input, each canonical nucleotide is represented by a one-hot vector in \(\mathbb R^4\),
+ with channels ordered \((\mathtt{A},\mathtt{C},\mathtt{G},\mathtt{T})\).
+  For \(W\in\mathbb R^{T\times m}\), the operator \(\RC_m\) reverses both the positions and the 
+  feature channels according to
+\[
+  (\RC_m W)_{t,j}=W_{T+1-t,m+1-j},\qquad \RC_m^2=I.
+\]
+For \(m=4\), channel reversal exchanges \(\mathtt{A}\leftrightarrow\mathtt{T}\) and \(\mathtt{C}\leftrightarrow\mathtt{G}\). The Caduceus-PS encoder \(H\), with output width \(m\), is equivariant under this change of strand and satisfies
+\[
+  H(\RC_4 X)=\RC_m H(X),\qquad X\in\mathbb R^{T\times 4}.
+\]
+
+\section{Inside a selective Mamba block}
+\subsection{Mamba block architecture}
+Let \(X\in\mathbb R^{T\times d}\) be the input to a Mamba block. Applying two learned projections at each position yields two streams, \(P_t=W_{\mathrm{in}}X_t\) and \(Z_t=W_{\mathrm{gate}}X_t\). The block computes
+\begin{equation}
+  U=\SiLU(\Conv(P)),\qquad S=\operatorname{SSM}(U),\qquad
+  Y_t=W_{\mathrm{out}}\bigl(S_t\odot\SiLU(Z_t)\bigr).
+  \label{eq:mamba}
+\end{equation}
+The causal convolution mixes nearby positions on the left. The state-space model (SSM) propagates
+information across the whole prefix. The final gate multiplies each SSM output component by the
+corresponding component of the activated \(Z\) stream. It is therefore very similar to the gated conv we 
+encountered in the MQAR paper (especially because we'll see that ssm is actually a long range convolution). 
+
+\subsection{Selective state-space model}
+Let \(U_t\in\mathbb R^{d_{\mathrm{inner}}}\) be the feature vector entering the SSM at position \(t\).
+Channel \(j\) has scalar input \(u_{t,j}=(U_t)_j\), scalar output \(y_{t,j}=S_{t,j}\), and state
+\(h_{t,j}\in\mathbb R^N\) with \(h_{0,j}=0\).
+\begin{equation}
+  h_{t,j}=\bar A_{t,j}h_{t-1,j}+\bar B_{t,j}u_{t,j},\qquad
+  y_{t,j}=C_{t,j}h_{t,j}+D_j u_{t,j}.
+  \label{eq:ssm}
+\end{equation}
+
+\textbf{Input dependence.} The learned diagonal matrix \(A_j\in\mathbb R^{N\times N}\) and skip
+weight \(D_j\in\mathbb R\) are fixed across inputs and positions. Projections of \(U_t\) give the
+step size \(\Delta_{t,j}\) and the write and read vectors \(B_{t,j}\) and \(C_{t,j}\), shared across
+channels. The discretization follows the Mamba reference scan.
+
+\textbf{Convolution form.} Unrolling \eqref{eq:ssm} gives input-dependent weights \(K_{t,k,j}(U)\).
+\[
+  y_{t,j}=D_j u_{t,j}+\sum_{k=1}^{t}K_{t,k,j}(U)u_{k,j},\qquad
+  K_{t,k,j}(U)=C_{t,j}\bar A_{t,j}\cdots\bar A_{k+1,j}\bar B_{k,j}.
+\]
+The transition product is the identity for \(k=t\). With constant coefficients, the output is a
+causal convolution \(y_{\cdot,j}=K_j*u_{\cdot,j}\) with kernel
+\(K_j[\ell]=C_j\bar A_j^{\ell}\bar B_j+D_j\mathbf{1}_{\{\ell=0\}}\) at lag \(\ell=t-k\ge 0\).
+
+\textbf{Parallel scan.} The updates are affine in \(h_{t-1,j}\) and compose associatively. A parallel
+prefix scan computes all states with \(O(T)\) work and \(O(\log T)\) depth at fixed width and state
+size. That is why it is still efficient to compute with GPU parallelism, 
+even though the SSM is sequential.
+
+\section{From Mamba to an equivariant network}
+Mamba network allow long range interaction but is is causal.
+\subsection{BiMamba for bi-directional context}
+Let \(\rev\) reverse positions only, so \((\rev X)_t=X_{T+1-t}\). BiMamba applies one causal block to \(X\) and another to \(\rev X\), then reverses the second output into the original order:
+\begin{equation}
+  \mathcal B(X)=M_{\rightarrow}(X)+\rev M_{\leftarrow}(\rev X).
+  \label{eq:bimamba}
+\end{equation}
+At position \(t\), the first term sees \(X_{1:t}\) and the second sees \(X_{t:T}\). The two passes
+ share the input and output projections, which account for most of the parameters. If all weights 
+ were tied in \eqref{eq:bimamba}, input reversal would simply exchange the two terms after realignment,
+  giving equivariance to plain reversal. Separate convolution and SSM parameters leave the directions
+  free to learn different functions.
+
+\subsection{Add equivariance or invariance to a network}
+\label{sec:strand-symmetry}
+\subsubsection{Equivariance and MambaDNA}
+For an even feature width \(D=2d\), split the input channels into two groups
+\[
+  X=[U,V],\qquad U,V\in\mathbb R^{T\times d}.
+\]
+Let \(M_\theta:\mathbb R^{T\times d}\to\mathbb R^{T\times d}\) be any sequence network of this shape,
+such as Mamba or BiMamba. Both branches use the same weights \(\theta\). The second branch applies
+\(\RC_d\) before and after the shared network, and the outputs are concatenated along the channels.
+\begin{equation}
+  \boxed{G_\theta([U,V])=\bigl[M_\theta(U),\,\RC_d M_\theta(\RC_d V)\bigr].}
+  \label{eq:layer}
+\end{equation}
+Since \(\RC_D[U,V]=[\RC_d V,\RC_d U]\) and \(\RC_d^2=I\), both orders of operation give
+\[
+  G_\theta(\RC_D X)
+  =\bigl[M_\theta(\RC_d V),\,\RC_d M_\theta(U)\bigr]
+  =\RC_D G_\theta(X).
+\]
+A MambaDNA block is exactly the construction in \eqref{eq:layer} with two BiMamba branches.
+Both apply the block \(\mathcal B\) from \eqref{eq:bimamba} with the same weights.
+Caduceus-PS embeds the one-hot input \(X_0\) as \([e(X_0),\,\RC_d e(\RC_4 X_0)]\) with a shared
+pointwise map \(e\).
+
+\textbf{Remark (language head).} Summing two aligned branches is another way to enforce
+equivariance. The final language head uses a shared pointwise projection
+\(\ell:\mathbb R^d\to\mathbb R^4\) to produce a vector of four logits per position, one per base.
+For the final features \(X=[U,V]\), it computes
+\[
+  L(X)=\ell(U)+\RC_4\ell(\RC_d V),\qquad L(\RC_D X)=\RC_4 L(X).
+\]
+
+\subsubsection{Invariance}
+\label{sec:invariance}
+For a sequence-level prediction, let \(M_\theta\) take the full \(D\)-channel input. Run the same
+network on \(X\) and on its reverse complement \(\RC_D X\), then average the two predictions.
+\begin{equation}
+  \boxed{I_\theta(X)=\tfrac12\bigl[M_\theta(X)+M_\theta(\RC_D X)\bigr].}
+  \label{eq:invariant}
+\end{equation}
+Applying \(\RC_D\) at the input exchanges the two terms because \(\RC_D^2=I\). Hence
+\(I_\theta(\RC_D X)=I_\theta(X)\).
+
+\textbf{Remark.} Caduceus-Ph uses this two-pass construction to obtain an RC-invariant predictor
+at downstream inference.
+
+\textbf{From an equivariant output.} Let \([U,V]\) be the output of an RC-equivariant model.
+Reverse complementation changes this output to \([\RC_d V,\RC_d U]\). The readout
+\(P([U,V])=U+\RC_d V\) is therefore invariant since
+\[
+  P([\RC_d V,\RC_d U])=\RC_d V+U=P([U,V]).
+\]
+
+\textbf{Remark.} Caduceus-PS uses the corresponding average of the two aligned branches after
+pooling over positions for downstream fine-tuning and inference.
+
+\section{Caduceus PS and PH Training and Downstream Prediction}
+\noindent\begin{minipage}[t]{0.62\linewidth}
+  \vspace{0pt}
+  \setlength{\parskip}{0.5em}
+  Both variants pre-train on the human reference genome with BERT-style masked language modeling.
+  The loss averages the negative log-probability of the correct bases at selected positions.
+
+  \textbf{Caduceus-PS} combines the equivariant embedding, MambaDNA stack, and language head
+  described in Section~\ref{sec:strand-symmetry}.
+
+  \textbf{Caduceus-Ph} uses a BiMamba stack only. RC equivariance isn't guaranteed 
+  but it is pre-trained and fine-tuned with RC augmentation to take it into account. 
+
+  Caduceus-PS has equivariant hidden representations by construction while Caduceus-Ph does not. This implies 
+  different head for downstream prediction where RC-invariance is required. For downstream prediction,
+  both variants use the invariant constructions described in Section~\ref{sec:invariance}.
+
+  For sequence classification, both variants use a \emph{mean-pooled hidden representation} and still using 
+  the same approach to get invariance at the end.
+  They average the final hidden vectors \(h_t\in\mathbb R^m\) over the \(T\) sequence positions
+  to obtain one vector \(\bar h=\tfrac{1}{T}\sum_{t=1}^T h_t\in\mathbb R^m\).
+
+  In the pre-training experiments, sharing projections enabled deeper BiMamba stacks at similar
+  parameter counts, and RC equivariance reduced the masked prediction loss.
+\end{minipage}\hfill
+\begin{minipage}[t]{0.35\linewidth}
+  \vspace{0pt}
+  \centering
+  \includegraphics[width=\linewidth]{caduceus_architecture.png}\par
+  {\footnotesize Caduceus architecture \cite[Fig.~2]{caduceus}.\par}
+\end{minipage}\par
+
+\section{Results reported in the paper}
+\textbf{Sequence classification.} On Genomic Benchmarks, Caduceus classifies each sequence from its
+mean-pooled hidden representation. At about 470,000 parameters, Ph has the highest mean accuracy on
+five of the eight tasks and PS on the other three. On Ensembl human enhancer annotation, PS scores
+\(0.900\), Ph \(0.893\), and HyenaDNA \(0.849\). On Nucleotide Transformer, where the metric varies by
+task, Ph leads on 8 of 18 tasks and NT-v2 leads on all three splice-site tasks
+\cite[Tables~1--2]{caduceus}.
+
+\textbf{Variant effects on gene expression.} The task is to predict whether a single-base variant
+affects gene expression. A frozen encoder processes the reference and alternate sequences separately,
+using about 131,000 bases of context for Caduceus. For each sequence, the authors mean-pool the hidden
+vectors over 1,536 bases centered on the variant. They concatenate the two vectors with tissue
+information and fit a separate RBF-kernel SVM for each distance range to the nearest transcription
+start site (TSS). Beyond 100,000 bases from the nearest TSS, PS (7.7M parameters) has the highest mean
+AUROC (\(0.586\)), ahead of Ph (\(0.580\)) and Enformer (252M parameters, \(0.563\))
+\cite[Fig.~4 and App.~D.3]{caduceus}.
+
+\textbf{Interpretation.} The variant scores reflect the encoder and SVM together, with input lengths
+differing across models. To establish that the encoder learned a direct variant--TSS interaction,
+we would need evidence about which positions drive its predictions. The authors selected SVM
+regularization by mean AUROC on the test set,
+which can bias the reported scores upward. Selecting it on a separate validation set would reserve
+the test chromosomes for the final estimate \cite[Table~7]{caduceus}.
+
+\reportpart{Our Implementation and Experiments}
+
+\section{Objectives and scope}
+\textit{State the experimental question and identify which components of Caduceus the project implements or evaluates.}
+
+\section{Implementation}
+\textit{Describe the implemented model variants, their configuration, and any simplifications or changes relative to the paper. Document the checks used to validate the implementation.}
+
+\section{Experimental protocol}
+\textit{Specify the data and splits, training setup, comparison models, and evaluation metrics.}
+
+\section{Results and discussion}
+\textit{Report the observed results, interpret them in light of the experimental question, and discuss the limitations of the comparisons.}
+
+{\small
+\setlength{\parskip}{0pt}
+\begin{thebibliography}{2}
+\bibitem{caduceus}
+Y. Schiff, C.-H. Kao, A. Gokaslan, T. Dao, A. Gu, and V. Kuleshov.
+\href{https://proceedings.mlr.press/v235/schiff24a.html}{Caduceus: Bi-Directional Equivariant Long-Range DNA Sequence Modeling}.
+ICML, PMLR 235, pp.\ 43632--43648, 2024.
+\bibitem{mamba}
+A. Gu and T. Dao.
+\href{https://arxiv.org/abs/2312.00752}{Mamba: Linear-Time Sequence Modeling with Selective State Spaces}.
+arXiv:2312.00752, 2023.
+\end{thebibliography}
+}
+\end{document}
