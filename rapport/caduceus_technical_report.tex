@@ -46,22 +46,19 @@
 \vspace{6pt}
 {\sffamily\small Mattis Borderies \hfill Technical report on Schiff et al.\ (ICML 2024)\par}
 
-{\small\textbf{AI disclosure.} AI was used to assist with report layout, to expedite the writing
- of certain formulas, and to translate from French to English. Some code snippets were also generated 
- by AI. However, all the written ideas, the report's structure and logic, as well as the architectural
-implementations, were done manually.
-\par}
+{\small\textbf{AI disclosure.} AI assisted with layout, formula typesetting, French-to-English
+translation, and some code snippets. All ideas, structure, reasoning, and implementations are our own.\par}
 
 \reportpart{Key Concepts of the Paper}
 
 \section{Modeling long DNA sequences}
-A chromosomal DNA strand can contain millions of nucleotides, represented by the letters \(\mathtt{A},\mathtt{T},\mathtt{C},\mathtt{G}\). Each base pairs with its complement on the opposite strand, \(\mathtt{A}\) with \(\mathtt{T}\) and \(\mathtt{C}\) with \(\mathtt{G}\). The strand opposite \(5'\text{-}\mathtt{ATCG}\text{-}3'\) is \(3'\text{-}\mathtt{TAGC}\text{-}5'\). Read from \(5'\) to \(3'\), the opposite strand gives \(\mathtt{CGAT}\), the \emph{reverse complement} (RC).
+A chromosomal DNA strand can contain millions of nucleotides, represented by the letters \(\mathtt{A},\mathtt{T},\mathtt{C},\mathtt{G}\). Each base pairs with its complement on the opposite strand, \(\mathtt{A}\) with \(\mathtt{T}\) and \(\mathtt{C}\) with \(\mathtt{G}\).
+The \emph{reverse complement} (RC) reverses the sequence and complements each base, as in
+\(\mathtt{ATCG}\mapsto\mathtt{CGAT}\).
 
-Protein-coding genes carry instructions for making proteins. Some DNA regions have no known function.
- Regulatory elements can be inactive in a given cell type, and active elements can enhance or repress
-  transcription from thousands of bases away, upstream or downstream of a gene. Dense self-attention 
-  has quadratic cost in sequence length. Caduceus \cite{caduceus} builds on Mamba \cite{mamba} to 
-  process long sequences with linear work while using context in both directions.
+Regulatory elements upstream or downstream of a gene can enhance or repress its transcription
+from up to about one million base pairs away. Modeling these effects calls for long-range bi-directional 
+context. Dense self-attention scales quadratically with sequence length and is therefore not suitable.
 
 At the encoder input, each canonical nucleotide is represented by a one-hot vector in \(\mathbb R^4\),
  with channels ordered \((\mathtt{A},\mathtt{C},\mathtt{G},\mathtt{T})\).
@@ -74,19 +71,19 @@ For \(m=4\), channel reversal exchanges \(\mathtt{A}\leftrightarrow\mathtt{T}\) 
 \[
   H(\RC_4 X)=\RC_m H(X),\qquad X\in\mathbb R^{T\times 4}.
 \]
-
+Thus, they builds Caduceus-PS to be equivariant with long range bi-directional context.
 \section{Inside a selective Mamba block}
 \subsection{Mamba block architecture}
-Let \(X\in\mathbb R^{T\times d}\) be the input to a Mamba block. Applying two learned projections at each position yields two streams, \(P_t=W_{\mathrm{in}}X_t\) and \(Z_t=W_{\mathrm{gate}}X_t\). The block computes
+Let \(X\in\mathbb R^{T\times d}\) be the input to a Mamba block. Two linear projections give
+\(P_t=W_{\mathrm{in}}X_t\) and \(Z_t=W_{\mathrm{gate}}X_t\). The block computes
 \begin{equation}
   U=\SiLU(\Conv(P)),\qquad S=\operatorname{SSM}(U),\qquad
   Y_t=W_{\mathrm{out}}\bigl(S_t\odot\SiLU(Z_t)\bigr).
   \label{eq:mamba}
 \end{equation}
-The causal convolution mixes nearby positions on the left. The state-space model (SSM) propagates
-information across the whole prefix. The final gate multiplies each SSM output component by the
-corresponding component of the activated \(Z\) stream. It is therefore very similar to the gated conv we 
-encountered in the MQAR paper (especially because we'll see that ssm is actually a long range convolution). 
+The causal convolution mixes neighboring positions, the state-space model (SSM) propagates
+information along the prefix, and \(\SiLU(Z_t)\) gates the SSM output elementwise, as in the
+MQAR paper's gated convolutions.
 
 \subsection{Selective state-space model}
 Let \(U_t\in\mathbb R^{d_{\mathrm{inner}}}\) be the feature vector entering the SSM at position \(t\).
@@ -118,7 +115,7 @@ size. That is why it is still efficient to compute with GPU parallelism,
 even though the SSM is sequential.
 
 \section{From Mamba to an equivariant network}
-Mamba network allow long range interaction but is is causal.
+Mamba netwwork capture long-range interactions but is causal. 
 \subsection{BiMamba for bi-directional context}
 Let \(\rev\) reverse positions only, so \((\rev X)_t=X_{T+1-t}\). BiMamba applies one causal block to \(X\) and another to \(\rev X\), then reverses the second output into the original order:
 \begin{equation}
@@ -126,10 +123,8 @@ Let \(\rev\) reverse positions only, so \((\rev X)_t=X_{T+1-t}\). BiMamba applie
   \label{eq:bimamba}
 \end{equation}
 At position \(t\), the first term sees \(X_{1:t}\) and the second sees \(X_{t:T}\). The two passes
- share the input and output projections, which account for most of the parameters. If all weights 
- were tied in \eqref{eq:bimamba}, input reversal would simply exchange the two terms after realignment,
-  giving equivariance to plain reversal. Separate convolution and SSM parameters leave the directions
-  free to learn different functions.
+share the input and output projections, which account for most of the parameters. Only the convolution and 
+SSM parameters differ between directions; tying them too would make B reversal-equivariant.
 
 \subsection{Add equivariance or invariance to a network}
 \label{sec:strand-symmetry}
@@ -188,7 +183,7 @@ Reverse complementation changes this output to \([\RC_d V,\RC_d U]\). The readou
 \textbf{Remark.} Caduceus-PS uses the corresponding average of the two aligned branches after
 pooling over positions for downstream fine-tuning and inference.
 
-\section{Caduceus PS and PH Training and Downstream Prediction}
+\section{Training and prediction in Caduceus-PS and Caduceus-Ph}
 \noindent\begin{minipage}[t]{0.62\linewidth}
   \vspace{0pt}
   \setlength{\parskip}{0.5em}
@@ -198,15 +193,16 @@ pooling over positions for downstream fine-tuning and inference.
   \textbf{Caduceus-PS} combines the equivariant embedding, MambaDNA stack, and language head
   described in Section~\ref{sec:strand-symmetry}.
 
-  \textbf{Caduceus-Ph} uses a BiMamba stack only. RC equivariance isn't guaranteed 
-  but it is pre-trained and fine-tuned with RC augmentation to take it into account. 
+  \textbf{Caduceus-Ph} uses a BiMamba stack only. RC equivariance
+  is not guaranteed but it is pre-trained and fine-tuned with RC
+  augmentation to take it into account
 
   Caduceus-PS has equivariant hidden representations by construction while Caduceus-Ph does not. This implies 
   different head for downstream prediction where RC-invariance is required. For downstream prediction,
   both variants use the invariant constructions described in Section~\ref{sec:invariance}.
 
-  For sequence classification, both variants use a \emph{mean-pooled hidden representation} and still using 
-  the same approach to get invariance at the end.
+  For sequence classification, both variants use a \emph{mean-pooled hidden representation}
+  before applying their respective invariant readouts.
   They average the final hidden vectors \(h_t\in\mathbb R^m\) over the \(T\) sequence positions
   to obtain one vector \(\bar h=\tfrac{1}{T}\sum_{t=1}^T h_t\in\mathbb R^m\).
 
